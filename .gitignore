@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+*.log
+.pgdata/
+.pg-ready
+.DS_Store

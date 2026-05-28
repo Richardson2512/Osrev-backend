@@ -1,0 +1,756 @@
+// Osrev v1 data model.
+// Design notes (see docs/research/01-crm-design.md + docs/prd/OSREV-PRD.md):
+//  - One `Contact` (Person) with a lifecycleStage. No separate Lead object, no manual convert.
+//  - The CRM is self-updating (agents write activities) BUT fully visible + manually editable.
+//  - Soft delete: items get `trashedAt` set, leave the UI immediately, stay 30 days, then the
+//    trash-cleanup loop hard-deletes them. Restore clears `trashedAt`.
+//  - EnrichmentRecord = the incoming/owned data store (CSV, Clay, providers, internal DB).
+//    The Enrichment Monitor Agent watches it and syncs Contacts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum LifecycleStage {
+  SUBSCRIBER
+  LEAD
+  MQL
+  SQL
+  OPPORTUNITY
+  CUSTOMER
+}
+
+enum EnrichmentSource {
+  CSV
+  CLAY
+  PROVIDER
+  INTERNAL_DB
+  MANUAL
+}
+
+enum ImportStatus {
+  PENDING
+  PROCESSING
+  DONE
+  FAILED
+}
+
+enum ActivityType {
+  ENRICHED
+  IMPORTED
+  MANUAL_EDIT
+  NOTE
+  STAGE_CHANGE
+  EMAIL_SENT
+  EMAIL_OPENED
+  EMAIL_CLICKED
+  EMAIL_REPLIED
+  EMAIL_BOUNCED
+  UNSUBSCRIBED
+  LINKEDIN_SENT
+  LINKEDIN_REPLIED
+  CALL
+  MEETING
+  SIGNAL
+  CAMPAIGN_ENROLLED
+  LEAD_CAPTURED
+  LEAD_QUALIFIED
+  LEAD_ROUTED
+  VISITOR_IDENTIFIED
+  TRASHED
+  RESTORED
+}
+
+enum ActorType {
+  USER
+  AGENT
+  SYSTEM
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  SOFT_DELETE
+  RESTORE
+  HARD_DELETE
+}
+
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  users    User[]
+  accounts Account[]
+  contacts Contact[]
+}
+
+model User {
+  id        String   @id @default(uuid())
+  orgId     String
+  name      String
+  email     String
+  seniorityLevel SeniorityLevel @default(EMPLOYEE)
+  managerId      String?
+  teamId         String?
+  isOwner        Boolean        @default(false)
+  createdAt DateTime @default(now())
+
+  org         Organization @relation(fields: [orgId], references: [id])
+  domainRoles DomainRole[]
+
+  @@index([orgId])
+}
+
+enum SeniorityLevel {
+  EMPLOYEE
+  MANAGER
+  DIRECTOR
+  VP
+  C_SUITE
+}
+
+enum Capability {
+  VIEW
+  USE
+  EDIT
+  CONFIGURE
+}
+
+// A user's functional role within one domain (access-control.md §2a).
+model DomainRole {
+  id         String     @id @default(uuid())
+  orgId      String
+  userId     String
+  domain     String // outreach | inbound | ads | sales-intel | crm | contracts | canvas
+  role       String // e.g. SDR, Manager, Ops, AE, Legal, Member, CRM Ops
+  capability Capability @default(USE)
+  createdAt  DateTime   @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@unique([userId, domain, role])
+  @@index([orgId, domain])
+}
+
+// An explicit restriction set by a higher-up (access-control.md §3, exception 2).
+model Gate {
+  id           String   @id @default(uuid())
+  orgId        String
+  setByUserId  String
+  resourceType String // Account | Deal | module | field
+  resourceId   String?
+  module       String?
+  field        String?
+  restrictFrom String   @default("BELOW") // BELOW | LATERAL | SPECIFIC_USERS | ROLES
+  createdAt    DateTime @default(now())
+
+  @@index([orgId, resourceType, resourceId])
+}
+
+model Account {
+  id        String   @id @default(uuid())
+  orgId     String
+  name      String
+  domain    String?
+  industry  String?
+  size      String?
+  ownerId   String?
+  source    EnrichmentSource @default(MANUAL)
+  fields    Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // trash
+  trashedAt   DateTime?
+  trashedById String?
+
+  org      Organization @relation(fields: [orgId], references: [id])
+  contacts Contact[]
+  deals    Deal[]
+
+  @@index([orgId, trashedAt])
+  @@index([orgId, domain])
+}
+
+model Contact {
+  id        String   @id @default(uuid())
+  orgId     String
+  accountId String?
+
+  firstName String?
+  lastName  String?
+  email     String?
+  title     String?
+  phone     String?
+  linkedinUrl String?
+
+  lifecycleStage LifecycleStage @default(LEAD)
+  leadScore      Int            @default(0)
+  ownerId        String?
+  source         EnrichmentSource @default(MANUAL)
+
+  // link back to the data store row that produced/last-updated this contact
+  enrichmentRecordId String?
+  customFields       Json     @default("{}")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // trash
+  trashedAt   DateTime?
+  trashedById String?
+
+  org         Organization @relation(fields: [orgId], references: [id])
+  account     Account?     @relation(fields: [accountId], references: [id])
+  activities  Activity[]
+  enrollments CampaignEnrollment[]
+  deals       Deal[]
+
+  // one CRM contact per (org, email); email may be null for partial records
+  @@unique([orgId, email])
+  @@index([orgId, trashedAt])
+  @@index([orgId, lifecycleStage])
+  @@index([enrichmentRecordId])
+}
+
+model Deal {
+  id        String   @id @default(uuid())
+  orgId     String
+  accountId String?
+  contactId String?
+
+  name      String
+  amount    Decimal? @db.Decimal(14, 2)
+  currency  String   @default("USD")
+  stage     String   @default("New")
+  ownerId   String?
+  closeDate DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  trashedAt   DateTime?
+  trashedById String?
+
+  account Account? @relation(fields: [accountId], references: [id])
+  contact Contact? @relation(fields: [contactId], references: [id])
+
+  @@index([orgId, trashedAt])
+  @@index([orgId, stage])
+}
+
+// Append-only timeline. Activities belong to a contact/account/deal and are not
+// trashed individually; they are the self-updating spine of the CRM.
+model Activity {
+  id        String   @id @default(uuid())
+  orgId     String
+  contactId String?
+  accountId String?
+  dealId    String?
+
+  type       ActivityType
+  source     String? // 'csv' | 'clay' | 'provider' | 'agent:enrichment' | 'outreach:email' ...
+  subject    String?
+  body       String?
+  metadata   Json     @default("{}")
+  occurredAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  contact Contact? @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, contactId, occurredAt])
+}
+
+// The outreach connection. A Campaign is a cold-outreach program; enrolling a contact
+// is the link between CRM and outreach. Outreach events flow back as Activities.
+model Campaign {
+  id        String   @id @default(uuid())
+  orgId     String
+  name      String
+  channel   String   @default("EMAIL") // EMAIL | LINKEDIN
+  status    String   @default("DRAFT") // DRAFT | ACTIVE | PAUSED
+  // send window (local hours, 0-24). Default always-on; users narrow to business hours.
+  sendWindowStart Int @default(0)
+  sendWindowEnd   Int @default(24)
+  createdAt DateTime @default(now())
+
+  steps       SequenceStep[]
+  enrollments CampaignEnrollment[]
+
+  @@index([orgId])
+}
+
+// A step in a campaign's outreach sequence (multi-step cadence).
+model SequenceStep {
+  id         String   @id @default(uuid())
+  orgId      String
+  campaignId String
+  stepOrder  Int      // 0-based position in the cadence
+  channel    String   @default("EMAIL") // EMAIL | LINKEDIN
+  delayDays  Int      @default(0) // wait after the previous step before this one fires
+  subject    String?
+  body       String?
+  createdAt  DateTime @default(now())
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, stepOrder])
+  @@index([orgId, campaignId])
+}
+
+model CampaignEnrollment {
+  id         String   @id @default(uuid())
+  orgId      String
+  campaignId String
+  contactId  String
+  status     String   @default("ACTIVE") // ACTIVE | PAUSED | REPLIED | COMPLETED | STOPPED | SUPPRESSED | BOUNCED
+  currentStep Int     @default(0) // index of the next step to send
+  nextActionAt DateTime? // when the dispatcher should fire the next step
+  lastStepAt   DateTime?
+  // RFC 5322 threading: follow-ups reference the first message so they thread in the inbox
+  threadId      String?
+  lastMessageId String?
+  enrolledAt DateTime @default(now())
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, contactId])
+  @@index([orgId, status, nextActionAt])
+}
+
+// The incoming / owned data store. Every external row (CSV, Clay, provider, internal DB)
+// lands here first. The Enrichment Monitor Agent diffs this table and syncs Contacts.
+model EnrichmentRecord {
+  id          String   @id @default(uuid())
+  orgId       String
+  source      EnrichmentSource
+  externalId  String?
+  email       String?
+  payload     Json     @default("{}")
+  contentHash String   // hash of normalized payload, to detect real changes
+  version     Int      @default(1)
+  batchId     String?
+
+  // when the SOURCE marks this row removed; the agent then trashes the linked contact
+  deletedAt DateTime?
+  // set once the agent has reflected the current version into the CRM
+  syncedAt  DateTime?
+
+  ingestedAt DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([orgId, syncedAt])
+  @@index([orgId, deletedAt])
+  @@index([orgId, source, externalId])
+}
+
+model ImportBatch {
+  id        String   @id @default(uuid())
+  orgId     String
+  source    EnrichmentSource
+  status    ImportStatus @default(PENDING)
+  totalRows Int      @default(0)
+  created   Int      @default(0)
+  updated   Int      @default(0)
+  errors    Int      @default(0)
+  createdAt DateTime @default(now())
+  finishedAt DateTime?
+
+  @@index([orgId, status])
+}
+
+model AuditLog {
+  id         String      @id @default(uuid())
+  orgId      String
+  entityType String
+  entityId   String
+  action     AuditAction
+  actorType  ActorType   @default(USER)
+  actorId    String?
+  before     Json?
+  after      Json?
+  reason     String?
+  createdAt  DateTime    @default(now())
+
+  @@index([orgId, entityType, entityId])
+}
+
+// Notifications power the chat floater's unread badge and proactive messages.
+model Notification {
+  id        String   @id @default(uuid())
+  orgId     String
+  type      String   // 'enrichment' | 'reply' | 'trash' | 'sequence' | 'system'
+  title     String
+  body      String?
+  contactId String?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([orgId, read, createdAt])
+}
+
+// ===== Communication layer: channels + threaded messages =====
+model Channel {
+  id        String   @id @default(uuid())
+  orgId     String
+  name      String
+  kind      String   @default("CHANNEL") // CHANNEL | SYSTEM | ACCOUNT | DEAL | DM
+  refId     String?  // account/deal id for contextual rooms
+  createdAt DateTime @default(now())
+
+  messages Message[]
+  reads    ChannelRead[]
+
+  @@index([orgId])
+}
+
+model Message {
+  id         String   @id @default(uuid())
+  orgId      String
+  channelId  String
+  authorType String   @default("USER") // USER | AGENT | SYSTEM
+  authorId   String?
+  body       String
+  contactId  String?  // deep-link target
+  metadata   Json     @default("{}")
+  createdAt  DateTime @default(now())
+
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, channelId, createdAt])
+}
+
+model ChannelRead {
+  id         String   @id @default(uuid())
+  orgId      String
+  channelId  String
+  userId     String
+  lastReadAt DateTime @default(now())
+
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@unique([channelId, userId])
+}
+
+// ===== Outreach sending infrastructure =====
+enum MailboxProvider {
+  SMTP
+  GMAIL
+  OUTLOOK
+  DRYRUN // no real send; logs the message (for local dev / unconfigured mailboxes)
+}
+
+model Mailbox {
+  id        String          @id @default(uuid())
+  orgId     String
+  provider  MailboxProvider @default(DRYRUN)
+  fromName  String?
+  fromEmail String
+  // SMTP credentials (v1 stores plaintext for dev; encrypt at rest before production)
+  smtpHost  String?
+  smtpPort  Int?
+  smtpUser  String?
+  smtpPass  String?
+  smtpSecure Boolean @default(false)
+  // sending controls
+  dailyLimit    Int     @default(50)
+  minGapSeconds Int     @default(90)
+  sentToday     Int     @default(0)
+  sentDate      String? // YYYY-MM-DD (server local) for daily reset
+  lastSentAt    DateTime?
+  status        String  @default("ACTIVE") // ACTIVE | PAUSED
+  // mailbox healing (Protect): graduated recovery phase + resilience score
+  recovery_phase   String @default("healthy") // healthy|warning|paused|quarantine|restricted_send|warm_recovery
+  resilience_score Int    @default(50)
+  phase_entered_at        DateTime?
+  clean_sends_since_phase Int       @default(0)
+  consecutive_pauses      Int       @default(0)
+  paused_reason           String?
+  paused_at               DateTime?
+  last_bounce_at          DateTime?
+  createdAt     DateTime @default(now())
+
+  @@index([orgId, status])
+}
+
+model EmailMessage {
+  id           String   @id @default(uuid())
+  orgId        String
+  campaignId   String?
+  enrollmentId String?
+  contactId    String?
+  mailboxId    String?
+  stepOrder    Int?
+  toEmail      String
+  fromEmail    String
+  subject      String
+  bodyHtml     String
+  messageId    String   // RFC 822 Message-ID
+  threadId     String?
+  inReplyTo    String?
+  trackToken   String   @unique
+  status       String   @default("SENT") // SENT | FAILED | BOUNCED
+  dryRun       Boolean  @default(false)
+  error        String?
+  sentAt       DateTime?
+  openedAt     DateTime?
+  firstClickAt DateTime?
+  repliedAt    DateTime?
+  createdAt    DateTime @default(now())
+
+  @@index([orgId, contactId])
+  @@index([orgId, campaignId])
+}
+
+model Suppression {
+  id        String   @id @default(uuid())
+  orgId     String
+  email     String
+  reason    String   @default("MANUAL") // MANUAL | UNSUBSCRIBE | BOUNCE
+  createdAt DateTime @default(now())
+
+  @@unique([orgId, email])
+  @@index([orgId])
+}
+
+// Contracts (agents-detail.md §F) - sensitive category. Loose refs (dealId/
+// accountId) mirror the rest of the v0 (no hard relation, like EmailMessage).
+model Contract {
+  id         String    @id @default(uuid())
+  orgId      String
+  dealId     String?
+  accountId  String?
+  ownerId    String? // deal owner / AE - for sensitive-category access
+  title      String
+  status     String    @default("DRAFT") // DRAFT | SENT | VIEWED | SIGNED | DECLINED
+  value      Decimal?  @db.Decimal(14, 2)
+  currency   String    @default("USD")
+  fileUrl    String?
+  sentAt     DateTime?
+  signedAt   DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([orgId, status])
+  @@index([orgId, dealId])
+}
+
+// Canvas (agents-detail.md §G) - team Notion: pages, projects, tasks.
+model CanvasPage {
+  id              String   @id @default(uuid())
+  orgId           String
+  parentId        String?
+  title           String
+  icon            String?
+  // optional binding to a graph record (a page link the CRM stores back)
+  refType         String? // ACCOUNT | DEAL | CONTACT | LEAD
+  refId           String?
+  authorType      String   @default("USER") // USER | AGENT
+  // human-authored pages are opt-in knowledge sources; agent call pages always ingest
+  knowledgeSource Boolean  @default(false)
+  body            Json     @default("{}") // block content
+  createdById     String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([orgId, parentId])
+  @@index([orgId, refType, refId])
+}
+
+model CanvasProject {
+  id          String   @id @default(uuid())
+  orgId       String
+  name        String
+  description String?
+  ownerId     String?
+  status      String   @default("active") // planned | active | on_hold | done | archived
+  health      String   @default("on_track") // on_track | at_risk | off_track
+  dueAt       DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  tasks CanvasTask[]
+
+  @@index([orgId, status])
+}
+
+model CanvasTask {
+  id           String    @id @default(uuid())
+  orgId        String
+  projectId    String?
+  title        String
+  description  String?
+  assigneeId   String?
+  creatorType  String    @default("user") // user | agent
+  status       String    @default("todo") // todo | in_progress | blocked | done
+  dueAt        DateTime?
+  // CRM link-back (the task relates to a record; CRM stores the link)
+  linkedType   String? // account | lead | deal
+  linkedId     String?
+  guests       String[]  @default([]) // external emails, sheet-scoped
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  project CanvasProject? @relation(fields: [projectId], references: [id])
+
+  @@index([orgId, status])
+  @@index([orgId, assigneeId])
+  @@index([orgId, projectId])
+}
+
+// Autonomy/approval (agent-hierarchy.md §5-7): a SUGGEST-mode agent emits a
+// Proposal; Buddy surfaces it (the proactive inbox); the user approves and Buddy
+// dispatches the stored command back down to the agent.
+model Proposal {
+  id        String    @id @default(uuid())
+  orgId     String
+  agentId   String // proposing agent
+  action    String // the command to dispatch on approval
+  params    Json      @default("{}")
+  rationale String?
+  preview   String?
+  status    String    @default("PENDING") // PENDING | APPROVED | DECLINED | EXECUTED | FAILED
+  result    Json?
+  createdAt DateTime  @default(now())
+  decidedAt DateTime?
+  decidedBy String?
+
+  @@index([orgId, status])
+}
+
+// ---------------------------------------------------------------------------
+// Inbound domain (agents-detail.md §B): capture -> qualify -> route, plus
+// visitor de-anonymization. CapturedLead is B1's raw audit/dedup record; the
+// canonical person still lives in Contact (CRM single-writer). Visitor +
+// VisitorEvent are B4's first-party pixel store. RoutingDecision is B3's
+// explainable, speed-to-lead-gated allocation record.
+// ---------------------------------------------------------------------------
+
+enum InboundSource {
+  FORM
+  WEB_VISITOR
+  AD_CONVERSION
+  CHAT
+  CONTENT
+  DEMO_REQUEST
+  INBOUND_EMAIL
+  OTHER
+}
+
+enum CaptureStatus {
+  NEW
+  RESOLVED // matched or created a Contact
+  MERGE_CONFLICT // conflicting non-empty fields; flagged for review, not overwritten
+  DISCARDED
+}
+
+enum VisitorTier {
+  FIRST_PARTY // deterministic self-id / CRM cookie / email-click stitch (~free)
+  IP_COMPANY // reverse-IP -> company (cheap; the everyday + EU default)
+  CONTACT_PERSON // person-level de-anon (BYOK, opt-in, intent+fit gated)
+}
+
+// B1. Every inbound entry point lands here first (form, web visitor, ad
+// conversion, chat, content, demo, inbound email). Kept for audit + dedup;
+// resolvedContactId/AccountId point at the CRM records it resolved to.
+model CapturedLead {
+  id         String        @id @default(uuid())
+  orgId      String
+  source     InboundSource @default(FORM)
+  email      String?
+  fullName   String?
+  company    String?
+  domain     String?
+  phone      String?
+  utm        Json? // { source, medium, campaign, term, content }
+  campaignId String?
+  consent    Json? // { marketing: bool, capturedAt: iso }
+  rawPayload Json          @default("{}") // kept verbatim for audit
+  status     CaptureStatus @default(NEW)
+  resolvedContactId String?
+  resolvedAccountId String?
+  conflictFields    Json? // fields that differed from the existing contact (review queue)
+  createdAt   DateTime  @default(now())
+  processedAt DateTime?
+
+  @@index([orgId, status])
+  @@index([orgId, createdAt])
+}
+
+// B4. A first-party web visitor (anonymous until a tier resolves it). visitorId
+// is the pixel's localStorage/cookie id; identity fields fill in as the
+// cost-tiered waterfall resolves company (Tier 3) and, when gated, person (Tier 2).
+model Visitor {
+  id            String       @id @default(uuid())
+  orgId         String
+  visitorId     String // first-party id from the pixel
+  firstSeenAt   DateTime     @default(now())
+  lastSeenAt    DateTime     @default(now())
+  pageCount     Int          @default(0)
+  tier          VisitorTier?
+  confidence    Float?
+  source        String? // 'form' | 'email_click' | 'ipinfo' | provider id
+  companyName   String?
+  companyDomain String?
+  region        String? // drives the EU person-level skip
+  resolvedAccountId String?
+  resolvedContactId String?
+  lastPath      String?
+  intentScore   Int       @default(0)
+  identifiedAt  DateTime?
+  tier2Charged  Boolean   @default(false) // budget dedup: never pay for a visitorId twice
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  events VisitorEvent[]
+
+  @@unique([orgId, visitorId])
+  @@index([orgId, lastSeenAt])
+  @@index([orgId, tier])
+}
+
+model VisitorEvent {
+  id         String   @id @default(uuid())
+  orgId      String
+  visitorRef String // Visitor.id
+  path       String
+  referrer   String?
+  utm        Json?
+  dwellSec   Int      @default(0)
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  visitor Visitor @relation(fields: [visitorRef], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt])
+  @@index([visitorRef])
+}
+
+// B3. Explainable allocation. ranked = [{ repId, score, factors:[{kind,contribution}] }].
+// chosenRepId null on conflict (SUGGEST). slaDueAt is the speed-to-lead deadline;
+// actedAt records when the owner first acted (SLA met); slaBreached flips when the
+// worker sweep finds the deadline passed with no action.
+model RoutingDecision {
+  id             String    @id @default(uuid())
+  orgId          String
+  contactId      String
+  ranked         Json      @default("[]")
+  chosenRepId    String?
+  splitWithRepId String?
+  conflict       Boolean   @default(false)
+  rationale      String?
+  slaDueAt       DateTime
+  slaBreached    Boolean   @default(false)
+  actedAt        DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@index([orgId, contactId])
+  @@index([orgId, slaBreached])
+}
